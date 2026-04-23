@@ -19,9 +19,6 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("TELEGRAM_BOT_TOKEN environment variable is not set")
 
-REPLIT_DOMAIN = os.environ.get("REPLIT_DOMAINS", "").split(",")[0].strip()
-PING_URL = f"https://{REPLIT_DOMAIN}/api/ping" if REPLIT_DOMAIN else None
-
 SUPPORTED_LANGUAGES = {
     "uz": "Uzbek 🇺🇿",
     "en": "English 🇬🇧",
@@ -42,9 +39,9 @@ SUPPORTED_LANGUAGES = {
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-user_settings: dict[int, dict] = {}
-user_custom_step: dict[int, str] = {}
-user_custom_source: dict[int, str] = {}
+user_settings: dict = {}
+user_custom_step: dict = {}
+user_custom_source: dict = {}
 
 
 def get_setting(uid: int) -> dict:
@@ -60,22 +57,38 @@ def lang_display(code: str) -> str:
 def mode_keyboard() -> telebot.types.InlineKeyboardMarkup:
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        telebot.types.InlineKeyboardButton("🇺🇿 Uzbek → 🇬🇧 English", callback_data="mode:uz:en"),
+        telebot.types.InlineKeyboardButton(
+            "🇺🇿 Uzbek → 🇬🇧 English", callback_data="mode:uz:en"
+        )
     )
     kb.add(
-        telebot.types.InlineKeyboardButton("🇬🇧 English → 🇺🇿 Uzbek", callback_data="mode:en:uz"),
-        telebot.types.InlineKeyboardButton("🇷🇺 Russian → 🇺🇿 Uzbek", callback_data="mode:ru:uz"),
+        telebot.types.InlineKeyboardButton(
+            "🇬🇧 English → 🇺🇿 Uzbek", callback_data="mode:en:uz"
+        ),
+        telebot.types.InlineKeyboardButton(
+            "🇷🇺 Russian → 🇺🇿 Uzbek", callback_data="mode:ru:uz"
+        ),
     )
     kb.add(
-        telebot.types.InlineKeyboardButton("🇩🇪 German → 🇺🇿 Uzbek", callback_data="mode:de:uz"),
-        telebot.types.InlineKeyboardButton("🇰🇷 Korean → 🇺🇿 Uzbek", callback_data="mode:ko:uz"),
+        telebot.types.InlineKeyboardButton(
+            "🇩🇪 German → 🇺🇿 Uzbek", callback_data="mode:de:uz"
+        ),
+        telebot.types.InlineKeyboardButton(
+            "🇰🇷 Korean → 🇺🇿 Uzbek", callback_data="mode:ko:uz"
+        ),
     )
     kb.add(
-        telebot.types.InlineKeyboardButton("🔀 Auto → Uzbek", callback_data="mode:auto:uz"),
-        telebot.types.InlineKeyboardButton("🔀 Auto → English", callback_data="mode:auto:en"),
+        telebot.types.InlineKeyboardButton(
+            "🔀 Auto → Uzbek", callback_data="mode:auto:uz"
+        ),
+        telebot.types.InlineKeyboardButton(
+            "🔀 Auto → English", callback_data="mode:auto:en"
+        ),
     )
     kb.add(
-        telebot.types.InlineKeyboardButton("⚙️ Custom pair", callback_data="mode:custom"),
+        telebot.types.InlineKeyboardButton(
+            "⚙️ Custom pair", callback_data="mode:custom"
+        )
     )
     return kb
 
@@ -125,7 +138,11 @@ def cmd_help(message: telebot.types.Message):
 @bot.message_handler(commands=["mode"])
 def cmd_mode(message: telebot.types.Message):
     user_custom_step.pop(message.from_user.id, None)
-    bot.send_message(message.chat.id, "🔄 <b>Choose translation mode:</b>", reply_markup=mode_keyboard())
+    bot.send_message(
+        message.chat.id,
+        "🔄 <b>Choose translation mode:</b>",
+        reply_markup=mode_keyboard(),
+    )
 
 
 @bot.message_handler(commands=["settings"])
@@ -230,7 +247,9 @@ def handle_text(message: telebot.types.Message):
         translated = GoogleTranslator(source=actual_source, target=target).translate(text)
 
         src_label = (
-            f"Auto ({lang_display(actual_source)})" if source == "auto" else lang_display(actual_source)
+            f"Auto ({lang_display(actual_source)})"
+            if source == "auto"
+            else lang_display(actual_source)
         )
         bot.reply_to(
             message,
@@ -239,7 +258,10 @@ def handle_text(message: telebot.types.Message):
 
     except Exception as e:
         logger.error(f"Translation error: {e}")
-        bot.reply_to(message, "❌ Translation failed. Please try again or use /mode to change settings.")
+        bot.reply_to(
+            message,
+            "❌ Translation failed. Please try again or use /mode to change settings.",
+        )
 
 
 # ── Flask keep-alive server ────────────────────────────────────────────────
@@ -249,37 +271,62 @@ flask_app = Flask(__name__)
 
 @flask_app.route("/")
 def home():
-    return "Bot is alive!"
+    return "Bot is alive!", 200
+
+
+@flask_app.route("/ping")
+def ping():
+    return "pong", 200
 
 
 def run_flask():
     flask_app.run(host="0.0.0.0", port=5000, use_reloader=False)
 
 
-# ── Self-ping thread ───────────────────────────────────────────────────────
+# ── Self-ping thread (uses localhost — no SSL issues) ─────────────────────
 
 def self_ping():
     time.sleep(30)
     while True:
-        try:
-            url = PING_URL or "http://localhost:80/api/ping"
-            resp = requests.get(url, timeout=10)
-            logger.info(f"Self-ping → {url} [{resp.status_code}]")
-        except Exception as e:
-            logger.warning(f"Self-ping failed: {e}")
+        for url in [
+            "http://localhost:5000/ping",
+            "http://localhost:80/api/ping",
+        ]:
+            try:
+                resp = requests.get(url, timeout=10)
+                logger.info(f"Self-ping OK → {url} [{resp.status_code}]")
+                break
+            except Exception as e:
+                logger.warning(f"Self-ping failed → {url}: {e}")
         time.sleep(120)
+
+
+# ── Polling loop with auto-restart ────────────────────────────────────────
+
+def run_bot():
+    while True:
+        try:
+            logger.info("Starting infinity_polling...")
+            bot.infinity_polling(
+                timeout=10,
+                long_polling_timeout=5,
+                skip_pending=True,
+                restart_on_change=False,
+            )
+        except Exception as e:
+            logger.error(f"Polling crashed: {e}. Restarting in 5 seconds...")
+            time.sleep(5)
 
 
 # ── Entry point ────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread = threading.Thread(target=run_flask, daemon=True, name="flask")
     flask_thread.start()
-    logger.info("Flask keep-alive started on port 5000")
+    logger.info("Flask server started on port 5000")
 
-    ping_thread = threading.Thread(target=self_ping, daemon=True)
+    ping_thread = threading.Thread(target=self_ping, daemon=True, name="ping")
     ping_thread.start()
-    logger.info("Self-ping thread started (every 2 minutes)")
+    logger.info("Self-ping thread started (every 2 min, via localhost)")
 
-    logger.info("Starting Telegram bot with infinity_polling...")
-    bot.infinity_polling(timeout=10, long_polling_timeout=5, skip_pending=True)
+    run_bot()
