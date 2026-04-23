@@ -1,23 +1,13 @@
-import asyncio
 import logging
 import os
+import threading
+import time
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+import requests
+import telebot
 from deep_translator import GoogleTranslator
-from langdetect import detect, LangDetectException
-
-from keep_alive import keep_alive
-from languages import LANG_FLAGS, SUPPORTED_LANGUAGES
+from flask import Flask
+from langdetect import LangDetectException, detect
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,279 +19,267 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("TELEGRAM_BOT_TOKEN environment variable is not set")
 
-bot = Bot(token=BOT_TOKEN)
-storage = MemoryStorage()
-dp = Dispatcher(storage=storage)
+REPLIT_DOMAIN = os.environ.get("REPLIT_DOMAINS", "").split(",")[0].strip()
+PING_URL = f"https://{REPLIT_DOMAIN}/api/ping" if REPLIT_DOMAIN else None
 
+SUPPORTED_LANGUAGES = {
+    "uz": "Uzbek 🇺🇿",
+    "en": "English 🇬🇧",
+    "ru": "Russian 🇷🇺",
+    "de": "German 🇩🇪",
+    "ko": "Korean 🇰🇷",
+    "fr": "French 🇫🇷",
+    "es": "Spanish 🇪🇸",
+    "tr": "Turkish 🇹🇷",
+    "zh-CN": "Chinese 🇨🇳",
+    "ar": "Arabic 🇸🇦",
+    "ja": "Japanese 🇯🇵",
+    "it": "Italian 🇮🇹",
+    "pt": "Portuguese 🇵🇹",
+    "pl": "Polish 🇵🇱",
+    "uk": "Ukrainian 🇺🇦",
+}
 
-class TranslateState(StatesGroup):
-    choosing_target = State()
-    translating = State()
-
-
-def build_language_keyboard(exclude: str = None) -> InlineKeyboardMarkup:
-    buttons = []
-    row = []
-    for code, name in SUPPORTED_LANGUAGES.items():
-        if code == exclude:
-            continue
-        flag = LANG_FLAGS.get(code, "")
-        row.append(
-            InlineKeyboardButton(
-                text=f"{flag} {name}", callback_data=f"lang:{code}"
-            )
-        )
-        if len(row) == 2:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-def build_mode_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🇺🇿 Uzbek → 🇬🇧 English",
-                    callback_data="mode:uz:en",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🇬🇧 English → 🇺🇿 Uzbek",
-                    callback_data="mode:en:uz",
-                ),
-                InlineKeyboardButton(
-                    text="🇷🇺 Russian → 🇺🇿 Uzbek",
-                    callback_data="mode:ru:uz",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🇩🇪 German → 🇺🇿 Uzbek",
-                    callback_data="mode:de:uz",
-                ),
-                InlineKeyboardButton(
-                    text="🇰🇷 Korean → 🇺🇿 Uzbek",
-                    callback_data="mode:ko:uz",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔀 Auto-detect → Uzbek",
-                    callback_data="mode:auto:uz",
-                ),
-                InlineKeyboardButton(
-                    text="🔀 Auto-detect → English",
-                    callback_data="mode:auto:en",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="⚙️ Custom language pair",
-                    callback_data="mode:custom",
-                ),
-            ],
-        ]
-    )
-
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
 user_settings: dict[int, dict] = {}
+user_custom_step: dict[int, str] = {}
+user_custom_source: dict[int, str] = {}
 
 
-def get_user_setting(user_id: int) -> dict:
-    return user_settings.get(user_id, {"source": "auto", "target": "uz"})
+def get_setting(uid: int) -> dict:
+    return user_settings.get(uid, {"source": "auto", "target": "uz"})
 
 
-@dp.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext):
-    await state.clear()
-    name = message.from_user.first_name or "there"
-    await message.answer(
-        f"👋 Hi, <b>{name}</b>!\n\n"
-        "I'm your <b>Uzbek Translator Bot</b> 🌐\n\n"
-        "I can translate between <b>Uzbek</b> and many other languages including "
-        "English, Russian, German, Korean, and more.\n\n"
-        "Just send me any text and I'll translate it automatically!\n\n"
-        "Use /mode to switch the translation direction, or /help for all commands.",
-        parse_mode="HTML",
+def lang_display(code: str) -> str:
+    if code == "auto":
+        return "Auto-detect 🔀"
+    return SUPPORTED_LANGUAGES.get(code, code)
+
+
+def mode_keyboard() -> telebot.types.InlineKeyboardMarkup:
+    kb = telebot.types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        telebot.types.InlineKeyboardButton("🇺🇿 Uzbek → 🇬🇧 English", callback_data="mode:uz:en"),
     )
+    kb.add(
+        telebot.types.InlineKeyboardButton("🇬🇧 English → 🇺🇿 Uzbek", callback_data="mode:en:uz"),
+        telebot.types.InlineKeyboardButton("🇷🇺 Russian → 🇺🇿 Uzbek", callback_data="mode:ru:uz"),
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("🇩🇪 German → 🇺🇿 Uzbek", callback_data="mode:de:uz"),
+        telebot.types.InlineKeyboardButton("🇰🇷 Korean → 🇺🇿 Uzbek", callback_data="mode:ko:uz"),
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("🔀 Auto → Uzbek", callback_data="mode:auto:uz"),
+        telebot.types.InlineKeyboardButton("🔀 Auto → English", callback_data="mode:auto:en"),
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("⚙️ Custom pair", callback_data="mode:custom"),
+    )
+    return kb
+
+
+def lang_keyboard(exclude: str = None) -> telebot.types.InlineKeyboardMarkup:
+    kb = telebot.types.InlineKeyboardMarkup(row_width=2)
+    buttons = [
+        telebot.types.InlineKeyboardButton(label, callback_data=f"lang:{code}")
+        for code, label in SUPPORTED_LANGUAGES.items()
+        if code != exclude
+    ]
+    kb.add(*buttons)
+    return kb
+
+
+@bot.message_handler(commands=["start"])
+def cmd_start(message: telebot.types.Message):
     uid = message.from_user.id
     if uid not in user_settings:
         user_settings[uid] = {"source": "auto", "target": "uz"}
+    name = message.from_user.first_name or "there"
+    bot.send_message(
+        message.chat.id,
+        f"👋 Hi, <b>{name}</b>!\n\n"
+        "I'm your <b>Uzbek Translator Bot</b> 🌐\n\n"
+        "Send me any text and I'll translate it automatically!\n\n"
+        "Use /mode to switch the translation direction, or /help for all commands.",
+    )
 
 
-@dp.message(Command("help"))
-async def cmd_help(message: Message):
-    await message.answer(
+@bot.message_handler(commands=["help"])
+def cmd_help(message: telebot.types.Message):
+    langs = "\n".join(f"• {label}" for label in SUPPORTED_LANGUAGES.values())
+    bot.send_message(
+        message.chat.id,
         "📖 <b>Commands</b>\n\n"
         "/start — Welcome message\n"
         "/mode — Choose translation direction\n"
-        "/settings — View current translation settings\n"
-        "/help — Show this help message\n\n"
+        "/settings — View current settings\n"
+        "/help — Show this help\n\n"
         "💡 <b>How it works</b>\n"
-        "• Send any text and it will be translated instantly\n"
-        "• Auto-detect mode figures out the language for you\n"
-        "• Use /mode to pick a specific source → target pair\n\n"
-        "🌐 <b>Supported languages</b>\n"
-        + "\n".join(
-            f"{LANG_FLAGS.get(c, '')} {n}"
-            for c, n in SUPPORTED_LANGUAGES.items()
-        ),
-        parse_mode="HTML",
+        "Just send any text — I'll detect the language and translate it.\n\n"
+        f"🌐 <b>Supported languages</b>\n{langs}",
     )
 
 
-@dp.message(Command("mode"))
-async def cmd_mode(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer(
-        "🔄 <b>Choose translation mode:</b>",
-        reply_markup=build_mode_keyboard(),
-        parse_mode="HTML",
-    )
+@bot.message_handler(commands=["mode"])
+def cmd_mode(message: telebot.types.Message):
+    user_custom_step.pop(message.from_user.id, None)
+    bot.send_message(message.chat.id, "🔄 <b>Choose translation mode:</b>", reply_markup=mode_keyboard())
 
 
-@dp.message(Command("settings"))
-async def cmd_settings(message: Message):
+@bot.message_handler(commands=["settings"])
+def cmd_settings(message: telebot.types.Message):
     uid = message.from_user.id
-    s = get_user_setting(uid)
-    src = s["source"]
-    tgt = s["target"]
-    src_name = "Auto-detect" if src == "auto" else f"{LANG_FLAGS.get(src, '')} {SUPPORTED_LANGUAGES.get(src, src)}"
-    tgt_name = f"{LANG_FLAGS.get(tgt, '')} {SUPPORTED_LANGUAGES.get(tgt, tgt)}"
-    await message.answer(
+    s = get_setting(uid)
+    bot.send_message(
+        message.chat.id,
         f"⚙️ <b>Current settings</b>\n\n"
-        f"Source: <b>{src_name}</b>\n"
-        f"Target: <b>{tgt_name}</b>\n\n"
+        f"Source: <b>{lang_display(s['source'])}</b>\n"
+        f"Target: <b>{lang_display(s['target'])}</b>\n\n"
         "Use /mode to change.",
-        parse_mode="HTML",
     )
 
 
-@dp.callback_query(F.data.startswith("mode:"))
-async def handle_mode(callback: CallbackQuery, state: FSMContext):
-    parts = callback.data.split(":")
-    uid = callback.from_user.id
+@bot.callback_query_handler(func=lambda c: c.data.startswith("mode:"))
+def handle_mode(call: telebot.types.CallbackQuery):
+    uid = call.from_user.id
+    parts = call.data.split(":")
 
     if parts[1] == "custom":
-        await state.set_state(TranslateState.choosing_target)
-        await state.update_data(step="source")
-        await callback.message.edit_text(
-            "⚙️ <b>Custom pair — choose SOURCE language:</b>",
-            reply_markup=build_language_keyboard(),
+        user_custom_step[uid] = "source"
+        bot.edit_message_text(
+            "⚙️ <b>Choose SOURCE language:</b>",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=lang_keyboard(),
             parse_mode="HTML",
         )
-        await callback.answer()
+        bot.answer_callback_query(call.id)
         return
 
-    source = parts[1]
-    target = parts[2]
+    source, target = parts[1], parts[2]
     user_settings[uid] = {"source": source, "target": target}
-
-    src_name = "Auto-detect" if source == "auto" else f"{LANG_FLAGS.get(source, '')} {SUPPORTED_LANGUAGES.get(source, source)}"
-    tgt_name = f"{LANG_FLAGS.get(target, '')} {SUPPORTED_LANGUAGES.get(target, target)}"
-
-    await callback.message.edit_text(
-        f"✅ Mode set: <b>{src_name}</b> → <b>{tgt_name}</b>\n\n"
-        "Now send me any text to translate!",
+    bot.edit_message_text(
+        f"✅ Mode set: <b>{lang_display(source)}</b> → <b>{lang_display(target)}</b>\n\nNow send me any text!",
+        call.message.chat.id,
+        call.message.message_id,
         parse_mode="HTML",
     )
-    await callback.answer("Mode updated!")
+    bot.answer_callback_query(call.id, "Mode updated!")
 
 
-@dp.callback_query(F.data.startswith("lang:"), TranslateState.choosing_target)
-async def handle_custom_lang(callback: CallbackQuery, state: FSMContext):
-    lang_code = callback.data.split(":")[1]
-    data = await state.get_data()
-    uid = callback.from_user.id
+@bot.callback_query_handler(func=lambda c: c.data.startswith("lang:"))
+def handle_lang(call: telebot.types.CallbackQuery):
+    uid = call.from_user.id
+    code = call.data.split(":")[1]
+    step = user_custom_step.get(uid)
 
-    if data.get("step") == "source":
-        await state.update_data(step="target", source=lang_code)
-        await callback.message.edit_text(
-            f"✅ Source: <b>{LANG_FLAGS.get(lang_code, '')} {SUPPORTED_LANGUAGES.get(lang_code, lang_code)}</b>\n\n"
-            "Now choose <b>TARGET language</b>:",
-            reply_markup=build_language_keyboard(exclude=lang_code),
+    if step == "source":
+        user_custom_source[uid] = code
+        user_custom_step[uid] = "target"
+        bot.edit_message_text(
+            f"✅ Source: <b>{lang_display(code)}</b>\n\nNow choose <b>TARGET language</b>:",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=lang_keyboard(exclude=code),
             parse_mode="HTML",
         )
-    else:
-        source = data.get("source", "auto")
-        user_settings[uid] = {"source": source, "target": lang_code}
-        src_name = f"{LANG_FLAGS.get(source, '')} {SUPPORTED_LANGUAGES.get(source, source)}"
-        tgt_name = f"{LANG_FLAGS.get(lang_code, '')} {SUPPORTED_LANGUAGES.get(lang_code, lang_code)}"
-        await state.clear()
-        await callback.message.edit_text(
-            f"✅ Mode set: <b>{src_name}</b> → <b>{tgt_name}</b>\n\n"
-            "Now send me any text to translate!",
+    elif step == "target":
+        source = user_custom_source.pop(uid, "auto")
+        user_custom_step.pop(uid, None)
+        user_settings[uid] = {"source": source, "target": code}
+        bot.edit_message_text(
+            f"✅ Mode set: <b>{lang_display(source)}</b> → <b>{lang_display(code)}</b>\n\nNow send me any text!",
+            call.message.chat.id,
+            call.message.message_id,
             parse_mode="HTML",
         )
 
-    await callback.answer()
+    bot.answer_callback_query(call.id)
 
 
-@dp.message(F.text)
-async def handle_text(message: Message, state: FSMContext):
-    current_state = await state.get_state()
-    if current_state is not None:
-        return
-
+@bot.message_handler(func=lambda m: m.text and not m.text.startswith("/"))
+def handle_text(message: telebot.types.Message):
     uid = message.from_user.id
-    text = message.text.strip()
-
-    if not text:
+    if uid in user_custom_step:
         return
 
-    s = get_user_setting(uid)
-    source = s["source"]
-    target = s["target"]
+    text = message.text.strip()
+    s = get_setting(uid)
+    source, target = s["source"], s["target"]
 
     try:
         if source == "auto":
-            detected = detect(text)
-            actual_source = detected
-            if detected == target:
-                actual_source = "uz" if target != "uz" else "en"
+            try:
+                detected = detect(text)
+            except LangDetectException:
+                bot.reply_to(
+                    message,
+                    "❌ Could not detect the language. Use /mode to set a specific source language.",
+                )
+                return
+            actual_source = detected if detected != target else ("en" if target == "uz" else "uz")
         else:
             actual_source = source
 
         if actual_source == target:
-            await message.answer("⚠️ Source and target language are the same.")
+            bot.reply_to(message, "⚠️ Source and target language are the same.")
             return
 
-        translator = GoogleTranslator(source=actual_source, target=target)
-        translated = translator.translate(text)
+        translated = GoogleTranslator(source=actual_source, target=target).translate(text)
 
-        src_display = (
-            f"Auto ({LANG_FLAGS.get(actual_source, '')} {SUPPORTED_LANGUAGES.get(actual_source, actual_source)})"
-            if source == "auto"
-            else f"{LANG_FLAGS.get(actual_source, '')} {SUPPORTED_LANGUAGES.get(actual_source, actual_source)}"
+        src_label = (
+            f"Auto ({lang_display(actual_source)})" if source == "auto" else lang_display(actual_source)
         )
-        tgt_display = f"{LANG_FLAGS.get(target, '')} {SUPPORTED_LANGUAGES.get(target, target)}"
-
-        await message.answer(
-            f"🔤 <b>{src_display}</b> → <b>{tgt_display}</b>\n\n"
-            f"{translated}",
-            parse_mode="HTML",
+        bot.reply_to(
+            message,
+            f"🔤 <b>{src_label}</b> → <b>{lang_display(target)}</b>\n\n{translated}",
         )
 
-    except LangDetectException:
-        await message.answer(
-            "❌ Could not detect the language. Please use /mode to set a specific source language."
-        )
     except Exception as e:
         logger.error(f"Translation error: {e}")
-        await message.answer(
-            "❌ Translation failed. Please try again or use /mode to change settings."
-        )
+        bot.reply_to(message, "❌ Translation failed. Please try again or use /mode to change settings.")
 
 
-async def main():
-    keep_alive()
-    logger.info("Starting Uzbek Translator Bot...")
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+# ── Flask keep-alive server ────────────────────────────────────────────────
 
+flask_app = Flask(__name__)
+
+
+@flask_app.route("/")
+def home():
+    return "Bot is alive!"
+
+
+def run_flask():
+    flask_app.run(host="0.0.0.0", port=5000, use_reloader=False)
+
+
+# ── Self-ping thread ───────────────────────────────────────────────────────
+
+def self_ping():
+    time.sleep(30)
+    while True:
+        try:
+            url = PING_URL or "http://localhost:80/api/ping"
+            resp = requests.get(url, timeout=10)
+            logger.info(f"Self-ping → {url} [{resp.status_code}]")
+        except Exception as e:
+            logger.warning(f"Self-ping failed: {e}")
+        time.sleep(120)
+
+
+# ── Entry point ────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+    logger.info("Flask keep-alive started on port 5000")
+
+    ping_thread = threading.Thread(target=self_ping, daemon=True)
+    ping_thread.start()
+    logger.info("Self-ping thread started (every 2 minutes)")
+
+    logger.info("Starting Telegram bot with infinity_polling...")
+    bot.infinity_polling(timeout=10, long_polling_timeout=5, skip_pending=True)
